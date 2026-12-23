@@ -1,0 +1,51 @@
+name: GPU prefix comparison
+on:
+  push:
+    branches: [ci/gpu-prefix-comparison]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'UnderLotus/omlx'
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['base optimized', 'optimized base']
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install upstream test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[mcp]'
+          python -m pip install 'pytest<9.2' pytest-asyncio pytest-xdist
+          python -c "from openai_harmony import load_harmony_encoding; load_harmony_encoding('HarmonyGptOss')"
+      - name: Compare full pytest runs on one runner
+        run: |
+          mkdir "$RUNNER_TEMP/results"
+          status=0
+          for variant in ${{ matrix.order }}; do
+            rev=HEAD
+            if [[ $variant == base ]]; then rev=HEAD^; fi
+            git restore --source="$rev" -- tests/test_{deepseek_v41_fused_decode,ernie5_5,hy_v4}.py
+            echo "::group::$variant"
+            start=$(date +%s)
+            /usr/bin/time -l python -m pytest -m 'not slow and not integration' -n 3 --dist loadgroup --no-loadscope-reorder --durations=50 --junitxml="$RUNNER_TEMP/results/$variant.xml" || status=1
+            echo "::endgroup::"
+            echo "$variant $(( $(date +%s) - start ))s" | tee -a "$RUNNER_TEMP/results/times.txt" "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: comparison-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/results
+          retention-days: 7

@@ -1104,6 +1104,10 @@ def _cache_arrays(cache):
     )
 
 
+def _snapshot(cache):
+    return [(key, None if value is None else mx.array(value)) for key, value in _cache_arrays(cache)]
+
+
 def _restored(cache):
     handler = CacheTypeRegistry.get_handler_for_object(cache[0])
     return [
@@ -1138,11 +1142,16 @@ def test_verify_rows_and_rollback_match_one_token_decode(prompt_len):
 
     for variant in ("single", "merged", "padded", "restored", "restored merged"):
         cache, tokens, logits = prefill(variant), [3], []
-        for _ in range(19):
+        accepts = (0, 3, 7)
+        lengths = [2 * (accepted + 1) + 1 for accepted in accepts]
+        references = {}
+        for length in range(1, max(lengths) + 1):
             logits.append(lm(mx.array([tokens[-1:]]), cache=cache).logits[0, -1])
             tokens.append(int(mx.argmax(logits[-1]).item()))
+            if length in lengths:
+                references[length] = _snapshot(cache)
         seq = mx.array([tokens])
-        for accepted in (0, 3, 7):
+        for accepted in accepts:
             cache, start = prefill(variant), 0
             for _ in range(2):
                 language.set_dspark_verify_armed(True)
@@ -1166,11 +1175,8 @@ def test_verify_rows_and_rollback_match_one_token_decode(prompt_len):
                 start += accepted + 1
             step = lm(seq[:, start : start + 1], cache=cache).logits[0, -1]
             assert mx.array_equal(step, logits[start]).item()
-            reference = prefill(variant)
-            for i in range(start + 1):
-                lm(seq[:, i : i + 1], cache=reference)
             for (_, got), (_, want) in zip(
-                _cache_arrays(cache), _cache_arrays(reference), strict=True
+                _cache_arrays(cache), references[start + 1], strict=True
             ):
                 assert (got is None and want is None) or mx.array_equal(
                     got, want
@@ -1194,28 +1200,28 @@ def test_requests_verified_together_match_their_own_decode(overrides):
             lm(prompt[:, start : start + 100], cache=cache)
         return cache
 
-    blocks, decoded = [], []
-    for prompt in prompts:
+    blocks, decoded, references = [], [], []
+    accepts = (1, 2)
+    for prompt, accepted in zip(prompts, accepts, strict=True):
         cache, tokens, logits = prefill(prompt), [3], []
-        for _ in range(4):
+        for row in range(4):
             logits.append(lm(mx.array([tokens[-1:]]), cache=cache).logits[0, -1])
             tokens.append(int(mx.argmax(logits[-1]).item()))
+            if row == accepted:
+                references.append(_snapshot(cache))
         blocks.append(tokens[:4])
         decoded.append(logits)
     rows, _, caches = lm.mtp_verify_rows(
         mx.array(blocks), [prefill(p) for p in prompts]
     )
-    for prompt, block, logits, out, cache, accepted in zip(
-        prompts, blocks, decoded, rows, caches, (1, 2)
+    for reference, logits, out, cache, accepted in zip(
+        references, decoded, rows, caches, accepts, strict=True
     ):
         for r in range(4):
             assert mx.array_equal(out[r], logits[r]).item()
         assert lm.mtp_partial_rollback(cache, accepted, 3)
-        reference = prefill(prompt)
-        for token in block[: accepted + 1]:
-            lm(mx.array([[token]]), cache=reference)
         for (_, got), (_, want) in zip(
-            _cache_arrays(cache), _cache_arrays(reference), strict=True
+            _cache_arrays(cache), reference, strict=True
         ):
             assert (got is None and want is None) or mx.array_equal(got, want).item()
 

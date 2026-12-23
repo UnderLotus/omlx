@@ -10,6 +10,7 @@ oQh routed experts.
 """
 
 import zlib
+from copy import deepcopy
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -349,6 +350,15 @@ def test_batched_index_queries_match_each_request_alone(batch):
         assert mx.array_equal(q[:, r : r + 1], alone[0]).item() and mx.array_equal(w[:, r : r + 1], alone[1]).item()
 
 
+def _prefill_prompts(model, prompts):
+    caches = []
+    for prompt in prompts:
+        cache = model.make_cache()
+        mx.eval(model(mx.array([prompt[:-1]]), cache=cache))
+        caches.append(cache)
+    return caches
+
+
 @pytest.mark.parametrize(
     "lengths,fmt",
     [
@@ -388,12 +398,8 @@ def test_batched_decode_matches_single_requests(monkeypatch, lengths, fmt):
     monkeypatch.setattr(decode_fused, "batched_attention", counted_attention)
     rng = np.random.default_rng(11)
     prompts = [rng.integers(3, 60, n).tolist() for n in lengths]
-    singles, rows = [], []
-    for p in prompts:
-        for target in (singles, rows):
-            cache = model.make_cache()
-            mx.eval(model(mx.array([p[:-1]]), cache=cache))
-            target.append(cache)
+    singles = _prefill_prompts(model, prompts)
+    rows = deepcopy(singles)
     batched = [DeepseekV41Cache.merge([rows[r][i] for r in range(batch)]) for i in range(len(rows[0]))]
     for item in batched:
         item.prepare(lengths=[4] * batch)
@@ -719,22 +725,24 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     rng = np.random.default_rng(29 + rows)
     prompt = rng.integers(3, 60, prompt_length).tolist()
     tokens = rng.integers(3, 60, rows + 1).tolist()   # confirmed token, drafts, next step
-    sequential, verified, accepted_only = (model.make_cache() for _ in range(3))
-    for cache in (sequential, verified, accepted_only):
-        mx.eval(model(mx.array([prompt]), cache=cache))
-    expected = [model(mx.array([[t]]), cache=sequential)[0, -1] for t in tokens[:rows]]
+    sequential = model.make_cache()
+    mx.eval(model(mx.array([prompt]), cache=sequential))
+    verified = deepcopy(sequential)
+    expected = []
+    for j, t in enumerate(tokens[:max(rows, accepted + 2)]):
+        if j == accepted + 1:
+            accepted_size = sequential[0].size()
+        expected.append(model(mx.array([[t]]), cache=sequential))
     got = model(mx.array([tokens[:rows]]), cache=verified, n_confirmed=1)
     for j in range(rows):
-        assert mx.array_equal(got[0, j], expected[j]).item(), f"row {j}"
+        assert mx.array_equal(got[0, j], expected[j][0, -1]).item(), f"row {j}"
     assert len(calls) == model._config.n_layers
     # A full window with enough index keys runs the compressor and indexer once per block.
     assert len(blocks) == (4 if prompt_length == 11 else 0)
     assert model.mtp_partial_rollback(verified, accepted, rows - 1)
-    for t in tokens[: accepted + 1]:
-        mx.eval(model(mx.array([[t]]), cache=accepted_only))
-    assert verified[0].size() == accepted_only[0].size()
+    assert verified[0].size() == accepted_size
     nxt = mx.array([[tokens[accepted + 1]]])
-    assert mx.array_equal(model(nxt, cache=verified), model(nxt, cache=accepted_only)).item()
+    assert mx.array_equal(model(nxt, cache=verified), expected[accepted + 1]).item()
 
 
 @pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
@@ -764,9 +772,11 @@ def test_requests_verified_together_match_their_batched_decode(fmt):
     def decode(cache, column):
         return model(mx.array([[block[column]] for block in blocks]), cache=cache)[:, -1]
 
-    sequential, accepted_only = batch(prefilled()), batch(prefilled())
-    expected = [decode(sequential, j) for j in range(3)]
     together = prefilled()
+    sequential = batch(deepcopy(together))
+    expected = [decode(sequential, j) for j in range(2)]
+    accepted_sizes = [layer.size() for layer in sequential]
+    expected.append(decode(sequential, 2))
     assert model.mtp_verify_rows_ok(together, 3)
     logits, hidden, together = model.mtp_verify_rows(mx.array(blocks), together)
     assert hidden.shape == (2, 3, 3 * model._config.dim)
@@ -774,11 +784,9 @@ def test_requests_verified_together_match_their_batched_decode(fmt):
         assert mx.array_equal(logits[:, j], want).item(), f"row {j}"
     for cache in together:
         assert model.mtp_partial_rollback(cache, 1, 2)
-    for j in range(2):
-        decode(accepted_only, j)
     together = batch(together)
-    assert all(a.size() == b.size() for a, b in zip(together, accepted_only))
-    assert mx.array_equal(decode(together, 2), decode(accepted_only, 2)).item()
+    assert [layer.size() for layer in together] == accepted_sizes
+    assert mx.array_equal(decode(together, 2), expected[2]).item()
 
 
 def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
@@ -988,12 +996,8 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
     model = verify_exact(_dspark_build(fmt))
     rng = np.random.default_rng(5)
     prompts = [rng.integers(3, 60, 13 + r).tolist() for r in range(batch)]
-    singles, rows, plain_rows = [], [], []
-    for p in prompts:
-        for target in (singles, rows, plain_rows):
-            cache = model.make_cache()
-            mx.eval(model(mx.array([p[:-1]]), cache=cache))
-            target.append(cache)
+    singles = _prefill_prompts(model, prompts)
+    rows, plain_rows = deepcopy(singles), deepcopy(singles)
 
     def merged(caches):
         return [DeepseekV41Cache.merge([caches[r][i] for r in range(batch)]) for i in range(len(caches[0]))]
@@ -1477,7 +1481,10 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
         mx.eval(model(mx.array([p]), cache=cache))
         return cache
 
-    solo_caches = [make_prefilled(prompts[r]) for r in range(2)]
+    batch_rows = [make_prefilled(prompt) for prompt in prompts]
+    solo_caches = deepcopy(batch_rows[:2])
+    ver_solo = deepcopy(batch_rows[0])
+    ver_bat = deepcopy(batch_rows[:2])
     solo_logits = [[] for _ in range(2)]
     for r in range(2):
         for j in range(r_n):
@@ -1485,7 +1492,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
             mx.eval(lg)
             solo_logits[r].append(lg)
 
-    batch_rows = [make_prefilled(prompts[r]) for r in range(b_n)]
     batch_cache = [DeepseekV41Cache.merge([batch_rows[r][li] for r in range(b_n)]) for li in range(c.n_layers)]
     for item in batch_cache:
         item.prepare(lengths=[16] * b_n)
@@ -1502,13 +1508,11 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
                 if a is not None or b is not None:
                     assert mx.array_equal(a, b).item(), f"cache slot {slot} layer {li} req {r}"
 
-    ver_solo = make_prefilled(prompts[0])
     lg_vs = model(mx.array([steps[0]]), cache=ver_solo, n_confirmed=1)[0]
     mx.eval(lg_vs)
     for j in range(r_n):
         assert mx.array_equal(lg_vs[j], solo_logits[0][j]).item(), f"verify solo vs decode_block step {j}"
 
-    ver_bat = [make_prefilled(prompts[r]) for r in range(2)]
     lg_vb, _, _ = model.mtp_verify_rows(mx.array([steps[0], steps[1]]), ver_bat)
     mx.eval(lg_vb)
     for r in range(2):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import zlib
+from copy import deepcopy
 
 import numpy as np
 import pytest
@@ -475,8 +476,10 @@ def test_exact_verify_rows_match_decode(monkeypatch, kind, bits, batched):
         lm(mx.array(ids[None, :prompt].astype(np.int32)), cache=cache)
         return cache
 
-    decoded = _decode_logits(lm, primed(), ids[prompt : prompt + block])
     cache = primed()
+    reference = deepcopy(cache)
+    decoded = _decode_logits(lm, reference, ids[prompt : prompt + 3])
+    decoded += _decode_logits(lm, deepcopy(reference), ids[prompt + 3 : prompt + block])
     cache_rollback.set_undo_armed(True)
     set_dspark_verify_armed(True)
     try:
@@ -490,8 +493,6 @@ def test_exact_verify_rows_match_decode(monkeypatch, kind, bits, batched):
 
     # Keep the bonus row and two drafts, then both caches decode alike.
     assert lm.mtp_partial_rollback(cache, accepted=2, num_drafts=block - 1)
-    reference = primed()
-    _decode_logits(lm, reference, ids[prompt : prompt + 3])
     tail = ids[prompt + 3 : prompt + 6] + 1
     for got, want in zip(
         _decode_logits(lm, cache, tail), _decode_logits(lm, reference, tail)
