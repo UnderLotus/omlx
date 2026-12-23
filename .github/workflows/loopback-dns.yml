@@ -1,0 +1,58 @@
+name: Loopback DNS comparison
+on:
+  push:
+    branches: [ci/loopback-dns-probe]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'UnderLotus/omlx'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[mcp]'
+          python -m pip install 'pytest<9.2' pytest-asyncio pytest-xdist
+      - name: Compare test servers without changing resolver behavior
+        run: |
+          mkdir "$RUNNER_TEMP/probe"
+          export PYTHONPATH="$RUNNER_TEMP/probe"
+          python - <<'PY'
+          import os, pathlib
+          pathlib.Path(os.environ['PYTHONPATH'], 'sitecustomize.py').write_text('''
+          import os, socket, sys, time
+          original = socket.gethostbyaddr
+          def measure(host):
+              start = time.perf_counter()
+              try:
+                  return original(host)
+              finally:
+                  elapsed = time.perf_counter() - start
+                  if host in ('127.0.0.1', '::1'):
+                      with open(os.environ['TRACE'], 'a') as log:
+                          print(os.getpid(), host, sys._getframe(1).f_code.co_name, round(elapsed, 6), file=log)
+          socket.gethostbyaddr = measure
+          ''')
+          PY
+          cli=tests/test_cli.py
+          mac=apps/omlx-mac/Tests/python/test_server_process_health.py
+          for rev in HEAD^ HEAD; do
+            git restore --source="$rev" -- "$cli" "$mac"
+            git diff --stat HEAD^ -- "$cli" "$mac"
+            export TRACE="$RUNNER_TEMP/$rev.txt"
+            touch "$TRACE"
+            python -m pytest -q --durations=0 "$cli::TestLifecycleCommand" "$mac::test_port_conflict_acts_only_on_the_pid_that_answered"
+            echo "Reverse lookups $rev:"
+            wc -l "$TRACE"
+            grep . "$TRACE" || true
+          done
